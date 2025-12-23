@@ -1,0 +1,394 @@
+/**
+ * Service de parsing des fichiers BIRS pour l'API
+ */
+
+interface BirsItem {
+  bagId: string;
+  passengerName: string;
+  pnr?: string;
+  seatNumber?: string;
+  class?: string;
+  psn?: string;
+  weight?: number;
+  route?: string;
+  categories?: string;
+  loaded?: boolean;
+  received?: boolean;
+}
+
+interface ParsedBirsFile {
+  items: BirsItem[];
+  totalCount: number;
+}
+
+class BirsParserService {
+  /**
+   * Parse un fichier BIRS (PDF, Excel, TXT, CSV)
+   */
+  async parseFile(fileName: string, fileContent: string): Promise<ParsedBirsFile> {
+    const extension = fileName.toLowerCase().split('.').pop() || '';
+    
+    console.log(`[BIRS Parser] Parsing ${extension.toUpperCase()} file:`, fileName);
+
+    let items: BirsItem[] = [];
+
+    try {
+      switch (extension) {
+        case 'pdf':
+          items = await this.parsePDF(fileContent);
+          break;
+        case 'xlsx':
+        case 'xls':
+          items = await this.parseExcel(fileContent);
+          break;
+        case 'csv':
+          items = await this.parseCSV(fileContent);
+          break;
+        case 'txt':
+        case 'tsv':
+          items = await this.parseText(fileContent);
+          break;
+        default:
+          console.warn(`[BIRS Parser] Unknown format: ${extension}`);
+      }
+    } catch (error) {
+      console.error('[BIRS Parser] Parse error:', error);
+    }
+
+    console.log(`[BIRS Parser] Found ${items.length} bagages`);
+
+    return {
+      items,
+      totalCount: items.length
+    };
+  }
+
+  /**
+   * Parse un fichier PDF (contenu texte extrait)
+   */
+  private async parsePDF(content: string): Promise<BirsItem[]> {
+    // Si le contenu est en base64, le décoder
+    if (content.startsWith('data:application/pdf;base64,')) {
+      const base64 = content.split(',')[1];
+      content = Buffer.from(base64, 'base64').toString('utf-8');
+    }
+
+    return this.parseTextLines(content);
+  }
+
+  /**
+   * Parse un fichier Excel (converti en CSV ou JSON)
+   */
+  private async parseExcel(content: string): Promise<BirsItem[]> {
+    // Essayer de parser comme JSON d'abord
+    try {
+      const jsonData = JSON.parse(content);
+      return this.parseExcelJSON(jsonData);
+    } catch {
+      // Sinon, traiter comme CSV
+      return this.parseCSV(content);
+    }
+  }
+
+  /**
+   * Parse Excel JSON
+   */
+  private parseExcelJSON(data: any): BirsItem[] {
+    const items: BirsItem[] = [];
+    const rows = Array.isArray(data) ? data : (data.data || []);
+
+    for (const row of rows) {
+      if (this.isHeaderRow(row) || this.isEmptyRow(row)) {
+        continue;
+      }
+
+      const item = this.parseExcelRow(row);
+      if (item) {
+        items.push(item);
+      }
+    }
+
+    return items;
+  }
+
+  /**
+   * Parse une ligne Excel
+   */
+  private parseExcelRow(row: any): BirsItem | null {
+    const bagId = this.extractValue(row, ['Bag ID', 'Tag Number', 'Baggage Tag', 'TAG', 'BAG_ID', 'bag_id']);
+    const passengerName = this.extractValue(row, ['Passenger Name', 'Name', 'PASSENGER', 'passenger_name', 'PAX_NAME']);
+    
+    if (!bagId || !passengerName) {
+      return null;
+    }
+
+    return {
+      bagId: bagId.toString().trim(),
+      passengerName: passengerName.toString().trim(),
+      pnr: this.extractValue(row, ['PNR', 'Booking Ref', 'booking_ref', 'RECORD_LOCATOR'])?.toString(),
+      seatNumber: this.extractValue(row, ['Seat', 'Seat Number', 'SEAT', 'seat_number'])?.toString(),
+      class: this.extractValue(row, ['Class', 'CLASS', 'class', 'Cabin'])?.toString(),
+      psn: this.extractValue(row, ['PSN', 'Seq', 'Sequence', 'psn'])?.toString(),
+      weight: this.parseWeight(this.extractValue(row, ['Weight', 'WEIGHT', 'weight', 'WT'])),
+      route: this.extractValue(row, ['Route', 'ROUTE', 'route'])?.toString(),
+      categories: this.extractValue(row, ['Categories', 'Special', 'SPECIAL'])?.toString(),
+      loaded: this.parseBoolean(this.extractValue(row, ['Loaded', 'LOADED', 'loaded'])),
+      received: this.parseBoolean(this.extractValue(row, ['Received', 'RECEIVED', 'received']))
+    };
+  }
+
+  /**
+   * Parse un fichier CSV
+   */
+  private async parseCSV(content: string): Promise<BirsItem[]> {
+    const items: BirsItem[] = [];
+    const lines = content.split(/\r?\n/);
+    const separator = content.includes(';') ? ';' : ',';
+    
+    // Première ligne = en-têtes
+    const headers = lines[0]?.split(separator).map(h => h.trim()) || [];
+    
+    // Parser chaque ligne
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+
+      const values = line.split(separator).map(v => v.trim());
+      const row: any = {};
+      
+      headers.forEach((header, index) => {
+        row[header] = values[index];
+      });
+
+      const item = this.parseExcelRow(row);
+      if (item) {
+        items.push(item);
+      }
+    }
+
+    return items;
+  }
+
+  /**
+   * Parse un fichier texte
+   */
+  private async parseText(content: string): Promise<BirsItem[]> {
+    return this.parseTextLines(content);
+  }
+
+  /**
+   * Parse les lignes de texte pour extraire les bagages
+   */
+  private parseTextLines(content: string): BirsItem[] {
+    const items: BirsItem[] = [];
+    const lines = content.split(/\r?\n/);
+    
+    let skippedHeaders = 0;
+    let skippedEmpty = 0;
+    let skippedInvalid = 0;
+    let parsed = 0;
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      
+      if (!trimmed) {
+        skippedEmpty++;
+        continue;
+      }
+      
+      if (this.isHeaderLine(trimmed)) {
+        skippedHeaders++;
+        continue;
+      }
+      
+      const item = this.parseTextLine(line);
+      if (item) {
+        items.push(item);
+        parsed++;
+      } else if (trimmed.length > 10) {
+        skippedInvalid++;
+      }
+    }
+
+    console.log(`[BIRS Parser] Lines stats - Total: ${lines.length}, Parsed: ${parsed}, Headers: ${skippedHeaders}, Empty: ${skippedEmpty}, Invalid: ${skippedInvalid}`);
+
+    return items;
+  }
+
+  /**
+   * Parse une ligne de texte
+   * Format flexible: "ET1234567890 DUPONT/JEAN [ABC123] [12A] [Y] [23KG]"
+   */
+  private parseTextLine(line: string): BirsItem | null {
+    const trimmed = line.trim();
+    
+    // Skip lignes vides ou en-têtes
+    // Ligne minimum: Bag ID (10 chars) + espace + nom (2 chars) = 13 chars
+    if (!trimmed || trimmed.length < 13 || this.isHeaderLine(trimmed)) {
+      return null;
+    }
+
+    // Pattern flexible: Tag(10-13 chars) + Nom (reste de la ligne)
+    // Le Bag ID doit être au début et être 10-13 caractères alphanumériques
+    const bagIdPattern = /^([A-Z0-9]{10,13})\s+(.+)$/i;
+    const bagIdMatch = trimmed.match(bagIdPattern);
+
+    if (!bagIdMatch) {
+      return null;
+    }
+
+    const bagId = bagIdMatch[1].trim();
+    const restOfLine = bagIdMatch[2].trim();
+
+    // Extraire le nom (tout jusqu'au premier code PNR potentiel ou fin)
+    // Nom peut contenir: lettres, /, espaces
+    const namePattern = /^([A-Z\/\s\-']+?)(?:\s+([A-Z0-9]{5,7}))?(?:\s+(\d{1,3}[A-Z]))?(?:\s+([A-Z]))?(?:\s+(\d+\.?\d*)\s*KG)?/i;
+    const nameMatch = restOfLine.match(namePattern);
+
+    if (nameMatch) {
+      const passengerName = nameMatch[1].trim().replace(/\s+/g, ' ');
+      
+      // Ne garder que les noms qui ont au moins 2 caractères
+      if (passengerName.length < 2) {
+        return null;
+      }
+
+      return {
+        bagId: bagId,
+        passengerName: passengerName,
+        pnr: nameMatch[2]?.trim(),
+        seatNumber: nameMatch[3]?.trim(),
+        class: nameMatch[4]?.trim(),
+        weight: this.parseWeight(nameMatch[5])
+      };
+    }
+
+    // Fallback ultra-simple: Bag ID + tout le reste comme nom
+    if (restOfLine.length >= 2) {
+      // Extraire juste le début du nom (avant tout ce qui ressemble à un code)
+      const simpleName = restOfLine.split(/\s+/);
+      let passengerName = simpleName[0];
+      
+      // Essayer d'ajouter le deuxième mot si ça ressemble à un nom
+      if (simpleName.length > 1 && /^[A-Z\/\-']+$/i.test(simpleName[1])) {
+        passengerName += ' ' + simpleName[1];
+      }
+
+      if (passengerName.length >= 2) {
+        return {
+          bagId: bagId,
+          passengerName: passengerName.trim().replace(/\s+/g, ' ')
+        };
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Extrait une valeur depuis un objet avec plusieurs clés possibles
+   */
+  private extractValue(obj: any, possibleKeys: string[]): any {
+    for (const key of possibleKeys) {
+      if (obj.hasOwnProperty(key) && obj[key] !== null && obj[key] !== undefined && obj[key] !== '') {
+        return obj[key];
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Vérifie si une ligne est un en-tête
+   */
+  private isHeaderLine(line: string): boolean {
+    const upperLine = line.toUpperCase();
+    
+    // En-têtes évidents (lignes qui contiennent principalement des mots-clés)
+    const headerKeywords = [
+      'BAGGAGE LIST', 'PASSENGER LIST', 'MANIFEST', 
+      '---', '===', '___', '***',
+      'PAGE', 'TOTAL', 'REPORT', 'SUMMARY'
+    ];
+    
+    // Si la ligne contient un de ces mots-clés évidents, c'est un en-tête
+    if (headerKeywords.some(keyword => upperLine.includes(keyword))) {
+      return true;
+    }
+
+    // Si la ligne est très courte (< 15 chars), probablement un en-tête
+    if (line.trim().length < 15) {
+      return true;
+    }
+
+    // Si la ligne contient "BAG ID" + "PASSENGER" ensemble, c'est un en-tête de colonne
+    if (upperLine.includes('BAG') && upperLine.includes('PASSENGER')) {
+      return true;
+    }
+
+    // Si la ligne ne commence pas par un code alphanumérique de 10+ chars, 
+    // et contient des mots comme "FLIGHT", "DATE", c'est probablement un en-tête
+    if (!/^[A-Z0-9]{10}/.test(line) && (upperLine.includes('FLIGHT') || upperLine.includes('DATE'))) {
+      return true;
+    }
+    
+    return false;
+  }
+
+  /**
+   * Vérifie si une ligne Excel est un en-tête
+   */
+  private isHeaderRow(row: any): boolean {
+    if (typeof row === 'object') {
+      const values = Object.values(row).join(' ').toUpperCase();
+      return this.isHeaderLine(values);
+    }
+    return false;
+  }
+
+  /**
+   * Vérifie si une ligne Excel est vide
+   */
+  private isEmptyRow(row: any): boolean {
+    if (typeof row === 'object') {
+      return Object.values(row).every(v => !v || v === '');
+    }
+    return true;
+  }
+
+  /**
+   * Parse le poids depuis différents formats
+   */
+  private parseWeight(value: any): number | undefined {
+    if (!value) return undefined;
+    
+    const str = value.toString().toUpperCase().replace(/[KG\s]/g, '');
+    const num = parseFloat(str);
+    
+    return isNaN(num) ? undefined : num;
+  }
+
+  /**
+   * Parse un booléen depuis différents formats
+   */
+  private parseBoolean(value: any): boolean | undefined {
+    if (value === undefined || value === null || value === '') {
+      return undefined;
+    }
+    
+    if (typeof value === 'boolean') {
+      return value;
+    }
+    
+    const str = value.toString().toUpperCase();
+    if (['YES', 'Y', 'TRUE', '1', 'OUI', 'LOADED', 'RECEIVED'].includes(str)) {
+      return true;
+    }
+    if (['NO', 'N', 'FALSE', '0', 'NON'].includes(str)) {
+      return false;
+    }
+    
+    return undefined;
+  }
+}
+
+export const birsParserService = new BirsParserService();
